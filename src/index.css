@@ -1,0 +1,142 @@
+@import "tailwindcss";
+
+@theme {
+  --color-cream: #FDF8F0;
+  --color-cream-soft: #F7F0E4;
+  --color-paper: #FFFDF9;
+  --color-ink: #2B231D;
+  --color-ink-soft: #6C5F54;
+  --color-ink-muted: #97897D;
+  --color-line: #E9DFD1;
+  --color-coral: #FF7A59;
+  --color-coral-deep: #E85E3D;
+  --color-sun: #FFD166;
+  --color-mint: #59C3A0;
+  --color-sky: #6BB4F5;
+  --color-berry: #B784E3;
+
+  --font-display: "Fraunces", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", Georgia, serif;
+  --font-heading: "Bricolage Grotesque", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+}
+
+@layer base {
+  html {
+    background-color: var(--color-cream);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100svh;
+    background-color: var(--color-cream);
+    background-image:
+      radial-gradient(circle at 12% 10%, rgba(255, 209, 102, 0.22), transparent 32%),
+      radial-gradient(circle at 88% 14%, rgba(168, 216, 255, 0.24), transparent 34%),
+      radial-gradient(circle at 82% 88%, rgba(255, 181, 200, 0.22), transparent 34%),
+      radial-gradient(circle at 15% 84%, rgba(168, 230, 207, 0.24), transparent 34%);
+    background-attachment: fixed;
+    overflow-x: hidden;
+  }
+
+  button, a {
+    cursor: pointer;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-coral);
+    outline-offset: 2px;
+  }
+}
+
+/* Soft floating bubble animations — lightweight transform-only for mobile smoothness */
+@keyframes bubble-float-a {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -8px, 0); }
+}
+
+@keyframes bubble-float-b {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(4px, 7px, 0); }
+}
+
+@keyframes bubble-float-c {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(-5px, -6px, 0); }
+}
+
+.animate-float-a {
+  animation: bubble-float-a 6.5s ease-in-out infinite;
+}
+.animate-float-b {
+  animation: bubble-float-b 7.8s ease-in-out infinite;
+}
+.animate-float-c {
+  animation: bubble-float-c 8.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-float-a,
+  .animate-float-b,
+  .animate-float-c {
+    animation: none !important;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}
+
+/* Warm subtle scrollbar for horizontal areas */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Gentle paper texture shadow */
+.soft-card {
+  background: var(--color-paper);
+  border: 1px solid rgba(233, 223, 209, 0.85);
+  box-shadow: 0 10px 30px -14px rgba(74, 54, 36, 0.14);
+}
+.soft-card-hover {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+}
+.soft-card-hover:hover {
+  transform: translateY(-3px);
+  box-shadow: 0 18px 36px -16px rgba(74, 54, 36, 0.2);
+}
+
+/* Custom warm bubble shine */
+.bubble-orb {
+  position: relative;
+  border-radius: 9999px;
+  box-shadow:
+    inset -8px -10px 22px rgba(43, 35, 29, 0.08),
+    inset 10px 10px 22px rgba(255, 255, 255, 0.65),
+    0 14px 28px -12px rgba(74, 54, 36, 0.18);
+  transition: transform 220ms cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 220ms ease;
+}
+.bubble-orb::after {
+  content: "";
+  position: absolute;
+  top: 16%;
+  left: 22%;
+  width: 26%;
+  height: 15%;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.55);
+  transform: rotate(-28deg);
+  pointer-events: none;
+}
+.bubble-orb:hover {
+  box-shadow:
+    inset -8px -10px 22px rgba(43, 35, 29, 0.08),
+    inset 10px 10px 22px rgba(255, 255, 255, 0.72),
+    0 22px 38px -14px rgba(74, 54, 36, 0.26);
+}
