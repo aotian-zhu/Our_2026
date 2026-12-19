@@ -1,7 +1,8 @@
 # Our 2026 — A Year We Shared
 
 > Not just my year. Our year.  
-> Different lives, different stories, different moments. Somehow, we were all here, in the same year.
+> Different lives, different stories, different moments. Somehow, we were all here, in the same year.  
+> A year written together, one memory at a time.
 
 Our 2026 是一个基于 **React + TypeScript + Vite + Tailwind CSS + Supabase** 的多人共同记忆网站。它不是传统社交媒体，也不是站长个人相册；每个人都可以免注册匿名在任意月份创建自己的独立故事（Part），并自由决定每条 Part 与每条评论的 Public / Private 可见性。
 
