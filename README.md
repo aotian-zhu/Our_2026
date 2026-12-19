@@ -20,7 +20,8 @@ Our_2026/
 ├── .env.example                                 # 环境变量模板（仅含前端公开 Key）
 ├── supabase/
 │   └── migrations/
-│       └── 20260101000000_init_our2026.sql      # 完整建表、索引、触发器、RLS、RPC、私有 Storage 桶与策略
+│       ├── 20260101000000_init_our2026.sql      # 完整建表、索引、触发器、RLS、RPC、私有 Storage 桶与策略
+│       └── 20261219000000_part_draft_publication.sql # 草稿发布状态与读取权限
 └── src/
     ├── config/constants.ts                      # 12 个月份马卡龙配色、泡泡非线性缩放、上传限制
     ├── types/database.ts                        # 数据模型类型定义
@@ -79,8 +80,8 @@ Our_2026/
 
 ### Step 3：执行数据库迁移与 RLS / Storage 策略
 1. 进入左侧 **SQL Editor → New query**。
-2. 将本项目中的 [20260101000000_init_our2026.sql](file:///e:/Our_2026/supabase/migrations/20260101000000_init_our2026.sql) **全部内容**复制粘贴到编辑器。
-3. 点击 **Run** 执行。成功后会创建：
+2. 新项目先完整执行 [初始迁移](supabase/migrations/20260101000000_init_our2026.sql)，再执行 [草稿发布迁移](supabase/migrations/20261219000000_part_draft_publication.sql)。已完成初始迁移的项目只需执行草稿发布迁移；不要重跑初始迁移。
+3. 迁移完成后，现有故事保留已发布状态（原公开/私密设置不变），上传媒体创建的新草稿仅作者和管理员可见。数据库包含：
    - 数据表：`admin_users`、`profiles`、`parts`、`media`、`comments`
    - 权限辅助函数：`is_admin()`、`can_view_part()`、`can_edit_part()`、`try_parse_part_uuid()`
    - RPC：`get_month_counts()`（`SECURITY INVOKER`，自动受 RLS 过滤）、`reorder_part_media()`
@@ -191,7 +192,7 @@ git push -u origin main
 ## 8. 已知限制与后续可扩展方向
 
 - **匿名身份恢复限制**：Supabase 匿名会话保存在当前设备浏览器中；清除浏览器数据、换手机或使用无痕模式会丢失原匿名身份，无法像传统账号一样通过密码找回。
-- **签名 URL 短时缓存**：将 Part 从 Public 切换为 Private 后，后端立即拒绝新请求；已签发的旧签名 URL 在过期时间（当前 1 小时）内仍可能被此前已加载该 URL 的浏览器短暂缓存。如需更短窗口，可在 `src/config/constants.ts` 调低 `SIGNED_URL_TTL_SECONDS`。
+- **媒体签名链接**：保存为私密后，未获授权的访客不能再取得新签名链接，已签发的链接不会立即撤销。当前应用签发的新链接有效期为 10 分钟；此前签发的链接仍按原有期限到期。已下载的副本也无法收回。
 - **孤立文件清理**：删除 Part 或媒体时前端会先删除 Storage 文件再删除数据库记录；若极端网络中断导致残留，可后续补充定期清理任务或 Supabase Edge Function。
 - **HEIC 兼容性**：部分桌面浏览器原生无法通过 Canvas 解码 iPhone HEIC 原图，程序已做自动回退（原样上传），但建议如希望桌面端完美缩略图预览，后续可按需接入服务端转换或 `heic2any`。
 - **扩展语言**：只需在 `src/i18n/locales/` 新增 `es.json`、`nb.json` 等文件，并在 `src/i18n/index.ts` 的 `SUPPORTED_LANGUAGES` 与 `resources` 中注册即可。

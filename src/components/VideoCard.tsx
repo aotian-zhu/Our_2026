@@ -39,8 +39,8 @@ export function VideoCard({ media }: VideoCardProps) {
   };
 
   return (
-    <div className="soft-card overflow-hidden rounded-3xl">
-      <div className="relative aspect-video w-full bg-[#1E1916]">
+    <div className="polaroid -rotate-[0.6deg] overflow-hidden">
+      <div className="relative aspect-video w-full overflow-hidden rounded-[3px] bg-[#1E1916]">
         {activated && videoUrl ? (
           <video
             src={videoUrl}

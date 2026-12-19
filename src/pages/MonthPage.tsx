@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Loader2, Plus } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -13,31 +13,53 @@ import type { MediaRow, PartRow, PartWithMeta } from '../types/database';
 export function MonthPage() {
   const { month: monthParam } = useParams();
   const parsedMonth = Math.min(12, Math.max(1, Number(monthParam) || 1));
-  const monthMeta = getMonthMeta(parsedMonth);
+  const { user, isAdmin, isLoading } = useAuth();
+  const scope = JSON.stringify([parsedMonth, user?.id, isAdmin, isLoading]);
+  return (
+    <MonthContents
+      key={scope}
+      parsedMonth={parsedMonth}
+      userId={user?.id}
+      isAdmin={isAdmin}
+      authLoading={isLoading}
+    />
+  );
+}
 
+function MonthContents({ parsedMonth, userId, isAdmin, authLoading }: {
+  parsedMonth: number;
+  userId?: string;
+  isAdmin: boolean;
+  authLoading: boolean;
+}) {
   const { t } = useTranslation();
-  const { user, isAdmin } = useAuth();
-
+  const monthMeta = getMonthMeta(parsedMonth);
   const [parts, setParts] = useState<PartWithMeta[]>([]);
-  const [totalCount, setTotalCount] = useState<number>(0);
+  const [totalCount, setTotalCount] = useState<number | null>(null);
   const [loading, setLoading] = useState(isSupabaseConfigured);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [failedOffset, setFailedOffset] = useState<number | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const nextOffset = useRef(0);
 
   const hydrateParts = useCallback(
-    async (rows: PartRow[]): Promise<PartWithMeta[]> => {
+    async (rows: PartRow[], signal: AbortSignal): Promise<PartWithMeta[]> => {
       if (rows.length === 0) return [];
 
       const authorIds = Array.from(new Set(rows.map((r) => r.author_id)));
       const partIds = rows.map((r) => r.id);
 
       const [profilesRes, mediaRes] = await Promise.all([
-        supabase.from('profiles').select('id, display_name').in('id', authorIds),
+        supabase.from('profiles').select('id, display_name').in('id', authorIds).abortSignal(signal),
         supabase
           .from('media')
           .select('*')
           .in('part_id', partIds)
-          .order('display_order', { ascending: true }),
+          .order('display_order', { ascending: true })
+          .abortSignal(signal),
       ]);
+      if (profilesRes.error) throw profilesRes.error;
+      if (mediaRes.error) throw mediaRes.error;
 
       const nameMap = new Map<string, string>();
       for (const p of profilesRes.data ?? []) {
@@ -70,14 +92,13 @@ export function MonthPage() {
   );
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean) => {
-      if (!isSupabaseConfigured) {
-        setParts([]);
-        setTotalCount(0);
-        setLoading(false);
-        return;
-      }
-
+    async (offset: number) => {
+      if (requestRef.current || offset !== nextOffset.current) return;
+      const request = new AbortController();
+      requestRef.current = request;
+      const { signal } = request;
+      const append = offset > 0;
+      setFailedOffset(null);
       if (append) setLoadingMore(true);
       else setLoading(true);
 
@@ -86,27 +107,43 @@ export function MonthPage() {
           .from('parts')
           .select('*', { count: 'exact' })
           .eq('month', parsedMonth)
+          .eq('is_published', true)
           .order('event_date', { ascending: false, nullsFirst: false })
           .order('created_at', { ascending: false })
-          .range(offset, offset + PARTS_PAGE_SIZE - 1);
+          .order('id', { ascending: false })
+          .range(offset, offset + PARTS_PAGE_SIZE - 1)
+          .abortSignal(signal);
 
+        if (signal.aborted) return;
         if (error) throw error;
-        const hydrated = await hydrateParts((data ?? []) as PartRow[]);
+        const hydrated = await hydrateParts((data ?? []) as PartRow[], signal);
+        if (signal.aborted) return;
+        nextOffset.current = offset + hydrated.length;
         setParts((prev) => (append ? [...prev, ...hydrated] : hydrated));
-        setTotalCount(count ?? hydrated.length);
+        setTotalCount(hydrated.length === 0 && append ? offset : count ?? nextOffset.current);
       } catch {
-        if (!append) setParts([]);
+        if (!signal.aborted) setFailedOffset(offset);
       } finally {
-        setLoading(false);
-        setLoadingMore(false);
+        if (!signal.aborted) {
+          requestRef.current = null;
+          setLoading(false);
+          setLoadingMore(false);
+        }
       }
     },
     [parsedMonth, hydrateParts]
   );
 
-  useEffect(() => {
-    void loadPage(0, false);
-  }, [loadPage, user?.id, isAdmin]);
+  useLayoutEffect(() => {
+    if (!isSupabaseConfigured || authLoading) return;
+    nextOffset.current = 0;
+    setLoadingMore(false);
+    void loadPage(0);
+    return () => {
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
+  }, [authLoading, loadPage]);
 
   // Batch-resolve only cover thumbnail URLs for visible cards (never full-res!)
   const coverPaths = parts
@@ -114,7 +151,15 @@ export function MonthPage() {
     .filter(Boolean);
   const { urlMap: coverUrlMap } = useSignedUrlMap(coverPaths);
 
-  const hasMore = parts.length < totalCount;
+  const hasMore = totalCount !== null && parts.length < totalCount;
+  const retry = (offset: number) => (
+    <div role="alert" className="py-5 text-center text-sm text-[#B3332B]">
+      <p>{t('common.error')}</p>
+      <button type="button" onClick={() => void loadPage(offset)} className="mt-2 font-bold underline">
+        {t('common.retry')}
+      </button>
+    </div>
+  );
 
   return (
     <div className="mx-auto max-w-6xl px-4 pb-16 pt-6 sm:px-6 sm:pt-10">
@@ -123,30 +168,40 @@ export function MonthPage() {
       {/* Back link */}
       <Link
         to="/year"
-        className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold text-[#6C5F54] transition hover:bg-[#F3EBE0] hover:text-[#2B231D]"
+        className="sticker-pill inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold text-[#5A4E43] transition hover:-rotate-1 hover:text-[#2B231D]"
       >
         <ArrowLeft className="h-3.5 w-3.5" />
         {t('month.backToYear')}
       </Link>
 
-      {/* Month header banner */}
+      {/* Month chapter label styled like a taped journal header */}
       <section
-        className="mt-4 flex flex-col items-start justify-between gap-5 rounded-[32px] border border-white/70 p-6 shadow-[0_18px_38px_-20px_rgba(74,54,36,0.22)] sm:flex-row sm:items-center sm:p-8"
+        className="relative mt-5 flex flex-col items-start justify-between gap-5 rounded-2xl border-[3px] border-[#FFFDF8] p-6 shadow-[0_18px_38px_-20px_rgba(64,45,28,0.28)] -rotate-[0.6deg] sm:flex-row sm:items-center sm:p-8"
         style={{ background: monthMeta.bg, color: monthMeta.text }}
       >
+        <span
+          aria-hidden="true"
+          className="washi-tape absolute -top-3 left-10 w-24 -rotate-3"
+          style={{ backgroundColor: 'rgba(255, 253, 248, 0.72)' }}
+        />
+        <span
+          aria-hidden="true"
+          className="washi-tape absolute -top-3 right-10 hidden w-20 rotate-6 sm:block"
+          style={{ backgroundColor: 'rgba(255, 253, 248, 0.65)' }}
+        />
         <div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-baseline gap-2.5">
             <span className="font-[var(--font-heading)] text-4xl font-extrabold tracking-tight sm:text-5xl">
               {monthMeta.abbr}
             </span>
-            <span className="rounded-full bg-white/55 px-3 py-1 text-xs font-bold backdrop-blur-xs">
+            <span className="font-hand text-2xl font-bold opacity-75">
               2026
             </span>
           </div>
-          <p className="mt-1.5 text-base font-semibold opacity-90 sm:text-lg">
+          <p className="mt-1 text-base font-bold opacity-90 sm:text-lg">
             {t(`months.${parsedMonth}`)}
-            {isSupabaseConfigured && (
-              <span className="ml-2.5 text-sm opacity-75">
+            {totalCount !== null && !loading && failedOffset !== 0 && (
+              <span className="ml-2.5 font-hand text-xl font-bold opacity-80">
                 · {t('month.storyCount', { count: totalCount })}
               </span>
             )}
@@ -155,7 +210,7 @@ export function MonthPage() {
 
         <Link
           to={`/new?month=${parsedMonth}`}
-          className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-[#2B231D] px-6 py-3 text-sm font-bold text-[#FDF8F0] shadow-md transition hover:-translate-y-0.5 hover:bg-[#3F342B] sm:w-auto"
+          className="stamp-btn inline-flex w-full items-center justify-center gap-2 rounded-full border-2 border-[#FFFDF8] bg-[#2A211B] px-6 py-3 text-sm font-bold text-[#FDF8F0] sm:w-auto"
         >
           <Plus className="h-4 w-4" />
           <span>{t('month.leaveMemory')}</span>
@@ -168,6 +223,8 @@ export function MonthPage() {
           <div className="flex justify-center py-16">
             <Loader2 className="h-7 w-7 animate-spin text-[#D85A3A]" />
           </div>
+        ) : failedOffset === 0 ? (
+          retry(0)
         ) : parts.length === 0 ? (
           <div className="mx-auto max-w-md rounded-3xl border border-dashed border-[#DCCFBE] bg-[#FFFDF9]/80 px-6 py-14 text-center">
             <span
@@ -196,9 +253,7 @@ export function MonthPage() {
               {parts.map((part) => {
                 const coverPath =
                   part.cover_media?.thumb_path || part.cover_media?.storage_path || '';
-                const showBadge = Boolean(
-                  isAdmin || (user && part.author_id === user.id)
-                );
+                const showBadge = isAdmin || part.author_id === userId;
                 return (
                   <PartCard
                     key={part.id}
@@ -210,12 +265,12 @@ export function MonthPage() {
               })}
             </div>
 
-            {hasMore && (
+            {failedOffset !== null ? retry(failedOffset) : hasMore && (
               <div className="mt-10 flex justify-center">
                 <button
                   type="button"
                   disabled={loadingMore}
-                  onClick={() => loadPage(parts.length, true)}
+                  onClick={() => void loadPage(parts.length)}
                   className="inline-flex items-center gap-2 rounded-full border border-[#DFD2C0] bg-[#FFFDF9] px-6 py-2.5 text-sm font-bold text-[#2B231D] shadow-xs transition hover:bg-white disabled:opacity-60"
                 >
                   {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}

@@ -40,10 +40,11 @@ export function RulesPage() {
           items.map((item, idx) => (
             <div
               key={idx}
-              className="soft-card flex gap-4 rounded-3xl p-5 sm:p-6"
+              style={{ transform: `rotate(${idx % 2 === 0 ? -0.5 : 0.6}deg)` }}
+              className="soft-card relative flex gap-4 rounded-2xl p-5 sm:p-6"
             >
               <span
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl font-[var(--font-heading)] text-sm font-extrabold text-[#2B231D]"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border-2 border-white font-hand text-xl font-bold text-[#2B231D] shadow-xs"
                 style={{ backgroundColor: ITEM_COLORS[idx % ITEM_COLORS.length] }}
               >
                 {idx + 1}

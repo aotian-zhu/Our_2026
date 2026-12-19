@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, CalendarDays, Loader2, Pencil, Trash2, UserRound } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
@@ -11,88 +11,142 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { formatEventDate, formatTimestamp } from '../lib/dates';
 import { getErrorMessage } from '../lib/errors';
-import { removeStoragePaths } from '../lib/storage';
+import { finishMediaCleanup, getPendingMediaCleanup, queueMediaDelete } from '../lib/storage';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import type { MediaRow, PartRow } from '../types/database';
 
 export function PartDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <PartDetailContents key={id} id={id} />;
+}
+
+function PartDetailContents({ id }: { id?: string }) {
   const navigate = useNavigate();
   const { t, i18n } = useTranslation();
-  const { user, isAdmin } = useAuth();
+  const { user, isAdmin, isLoading, isAnonymous } = useAuth();
   const { showToast } = useToast();
+  const userId = user?.id;
+  const scope = JSON.stringify([userId, isAdmin]);
+  const guestScope = JSON.stringify([undefined, false]);
+  const [loadedScope, setLoadedScope] = useState<string | null>(null);
+  const lifetimeRef = useRef<AbortController | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
 
   const [part, setPart] = useState<PartRow | null>(null);
   const [authorName, setAuthorName] = useState<string>('');
   const [media, setMedia] = useState<MediaRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [deleting, setDeleting] = useState(false);
+  const [pendingPartId, setPendingPartId] = useState<string | null>(null);
 
   const loadDetail = useCallback(async () => {
+    if (!lifetimeRef.current || lifetimeRef.current.signal.aborted || isLoading) return;
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
+    const { signal } = request;
     if (!id || !isSupabaseConfigured) {
+      setLoadedScope(scope);
       setLoading(false);
       return;
     }
     setLoading(true);
+    setPendingPartId(null);
     try {
       const { data: partRow, error } = await supabase
         .from('parts')
         .select('*')
         .eq('id', id)
+        .abortSignal(signal)
         .maybeSingle();
 
-      if (error || !partRow) {
+      if (signal.aborted) return;
+      if (error) throw error;
+      if (!partRow) {
+        const pending = userId && (await getPendingMediaCleanup(id))?.part_deleted;
+        if (signal.aborted) return;
         setPart(null);
-        setLoading(false);
+        if (pending) setPendingPartId(id);
         return;
       }
-
-      setPart(partRow as PartRow);
 
       const [profileRes, mediaRes] = await Promise.all([
         supabase
           .from('profiles')
           .select('display_name')
           .eq('id', partRow.author_id)
+          .abortSignal(signal)
           .maybeSingle(),
         supabase
           .from('media')
           .select('*')
           .eq('part_id', partRow.id)
           .order('display_order', { ascending: true })
-          .order('created_at', { ascending: true }),
+          .order('created_at', { ascending: true })
+          .abortSignal(signal),
       ]);
 
-      setAuthorName(profileRes.data?.display_name ?? t('month.anonymous'));
+      if (signal.aborted) return;
+      setPart(partRow as PartRow);
+      setAuthorName(profileRes.data?.display_name ?? '');
       setMedia((mediaRes.data ?? []) as MediaRow[]);
-    } catch {
-      setPart(null);
+    } catch (err) {
+      if (!signal.aborted) {
+        setPart(null);
+        showToast(getErrorMessage(err, i18n.t('common.error')), 'error');
+      }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) {
+        setLoadedScope(scope);
+        setLoading(false);
+      }
     }
-  }, [id, t]);
+  }, [id, i18n, isLoading, scope, userId, showToast]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    lifetimeRef.current = lifetime;
+    setDeleting(false);
     void loadDetail();
-  }, [loadDetail, user?.id, isAdmin]);
+    return () => {
+      lifetime.abort();
+      requestRef.current?.abort();
+    };
+  }, [loadDetail]);
 
   const handleDelete = async () => {
-    if (!part || !window.confirm(t('part.deleteConfirm'))) return;
+    const signal = lifetimeRef.current?.signal;
+    if (!signal || signal.aborted || loadedScope !== scope || !id || deleting || (!part && pendingPartId !== id)) return;
+    if (part && !window.confirm(t('part.deleteConfirm'))) return;
     setDeleting(true);
     try {
-      // Remove storage objects first while the Part row still authorizes deletion
-      await removeStoragePaths(media.flatMap((m) => [m.storage_path, m.thumb_path]));
-      const { error } = await supabase.from('parts').delete().eq('id', part.id);
-      if (error) throw error;
+      if (part) {
+        await queueMediaDelete(id);
+        if (!signal.aborted) {
+          setPendingPartId(id);
+          setPart(null);
+          setMedia([]);
+        }
+      }
+      await finishMediaCleanup(id);
+      if (signal.aborted) return;
+      setPendingPartId(null);
       showToast(t('part.deleted'), 'success');
-      navigate(`/month/${part.month}`, { replace: true });
+      navigate(part ? `/month/${part.month}` : '/year', { replace: true });
     } catch (err) {
+      if (signal.aborted) return;
       showToast(getErrorMessage(err, t('common.error')), 'error');
-      setDeleting(false);
+      if (part) void loadDetail();
+    } finally {
+      if (!signal.aborted) setDeleting(false);
     }
   };
 
-  if (loading) {
+  // Keep the composer mounted while a guest creates an identity on a public part.
+  const publicGuestHandoff = loadedScope === guestScope && isAnonymous &&
+    part?.is_published && part.visibility === 'PUBLIC';
+  const canEdit = loadedScope === scope && Boolean(user && (part?.author_id === user.id || isAdmin));
+  if (isLoading || (!publicGuestHandoff && (loading || loadedScope !== scope))) {
     return (
       <div className="flex min-h-[50svh] items-center justify-center">
         <Loader2 className="h-7 w-7 animate-spin text-[#FF7A59]" />
@@ -106,7 +160,16 @@ export function PartDetailPage() {
         <h1 className="font-[var(--font-display)] text-2xl font-bold text-[#2B231D]">
           {t('part.notFoundTitle')}
         </h1>
-        <p className="mt-2 text-sm leading-relaxed text-[#6C5F54]">{t('part.notFoundBody')}</p>
+        {userId && pendingPartId === id ? (
+          <div role="status" className="mt-3 text-sm text-[#B3332B]">
+            <p>{t('part.cleanupPending', { defaultValue: 'Part 已删除，附件清理尚未确认。' })}</p>
+            <button type="button" disabled={deleting} onClick={handleDelete} className="mt-2 underline disabled:opacity-50">
+              {t('part.retryCleanup', { defaultValue: '重试附件清理' })}
+            </button>
+          </div>
+        ) : (
+          <p className="mt-2 text-sm leading-relaxed text-[#6C5F54]">{t('part.notFoundBody')}</p>
+        )}
         <Link
           to="/year"
           className="mt-6 inline-flex items-center gap-2 rounded-full bg-[#2B231D] px-6 py-2.5 text-sm font-bold text-white"
@@ -120,7 +183,6 @@ export function PartDetailPage() {
   const monthMeta = getMonthMeta(part.month);
   const photos = media.filter((m) => m.media_type === 'IMAGE');
   const videos = media.filter((m) => m.media_type === 'VIDEO');
-  const canEdit = Boolean(user && (part.author_id === user.id || isAdmin));
   const eventDate = formatEventDate(part.event_date, i18n.language);
 
   return (
@@ -157,12 +219,17 @@ export function PartDetailPage() {
         )}
       </div>
 
-      {/* 1. Title & Header */}
-      <header className="mt-6">
+      {/* 1. Title & Header (taped journal header) */}
+      <header className="relative mt-6 rounded-2xl border border-[#E5D7C3] bg-[#FFFDF8] p-6 shadow-[0_16px_34px_-18px_rgba(42,33,27,0.2)] sm:p-8">
+        <span
+          aria-hidden="true"
+          className="washi-tape absolute -top-3 left-8 w-24 -rotate-3"
+          style={{ backgroundColor: monthMeta.softBg, borderBottom: '1px solid rgba(0,0,0,0.04)' }}
+        />
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to={`/month/${part.month}`}
-            className="rounded-full px-3 py-1 font-[var(--font-heading)] text-xs font-extrabold tracking-wider transition hover:opacity-85"
+            className="rounded-full border border-white/80 px-3 py-1 font-[var(--font-heading)] text-xs font-extrabold tracking-wider shadow-xs transition hover:-rotate-2"
             style={{ background: monthMeta.bg, color: monthMeta.text }}
           >
             {monthMeta.abbr} 2026
@@ -175,13 +242,13 @@ export function PartDetailPage() {
         </h1>
 
         {/* 2. Author & Event Date */}
-        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-[#6C5F54]">
+        <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-dashed border-[#EAE0D1] pt-3.5 text-sm text-[#6C5F54]">
           <span className="inline-flex items-center gap-1.5 font-semibold text-[#2B231D]">
             <UserRound className="h-4 w-4 text-[#FF7A59]" />
-            {authorName}
+            {authorName || t('month.anonymous')}
           </span>
           {eventDate && (
-            <span className="inline-flex items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 font-hand text-lg font-bold text-[#6C5F54]">
               <CalendarDays className="h-4 w-4 text-[#8C7B6E]" />
               {eventDate}
             </span>
@@ -192,9 +259,9 @@ export function PartDetailPage() {
         </div>
       </header>
 
-      {/* 3. Story text description */}
+      {/* 3. Story text description on warm ruled notebook paper */}
       {part.content.trim() && (
-        <section className="mt-8 whitespace-pre-wrap break-words text-[16px] leading-[1.8] text-[#352B23] sm:text-[17px]">
+        <section className="notebook-paper mt-7 rounded-2xl border border-[#E7DAC6] px-6 py-7 shadow-[0_12px_28px_-18px_rgba(42,33,27,0.18)] whitespace-pre-wrap break-words text-[16px] leading-[36px] text-[#352B23] sm:px-8 sm:text-[17px]">
           {part.content}
         </section>
       )}

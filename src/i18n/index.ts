@@ -3,12 +3,13 @@ import { initReactI18next } from 'react-i18next';
 import LanguageDetector from 'i18next-browser-languagedetector';
 import en from './locales/en.json';
 import zh from './locales/zh.json';
+import es from './locales/es.json';
 
 export const SUPPORTED_LANGUAGES = [
   { code: 'en', label: 'English', nativeLabel: 'English' },
   { code: 'zh', label: 'Chinese (Simplified)', nativeLabel: '简体中文' },
-  // Future languages can be registered here (e.g., es, nb):
-  // { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
+  { code: 'es', label: 'Spanish', nativeLabel: 'Español' },
+  // Future languages can be registered here (e.g., nb):
   // { code: 'nb', label: 'Norwegian', nativeLabel: 'Norsk' },
 ] as const;
 
@@ -21,9 +22,10 @@ i18n
     resources: {
       en: { translation: en },
       zh: { translation: zh },
+      es: { translation: es },
     },
     fallbackLng: 'en',
-    supportedLngs: ['en', 'zh'],
+    supportedLngs: ['en', 'zh', 'es'],
     nonExplicitSupportedLngs: true,
     load: 'languageOnly',
     detection: {
@@ -38,7 +40,9 @@ i18n
 
 // Keep <html lang> in sync
 const updateHtmlLang = (lng: string) => {
-  document.documentElement.lang = lng.startsWith('zh') ? 'zh-CN' : 'en';
+  if (lng.startsWith('zh')) document.documentElement.lang = 'zh-CN';
+  else if (lng.startsWith('es')) document.documentElement.lang = 'es';
+  else document.documentElement.lang = 'en';
 };
 updateHtmlLang(i18n.language || 'en');
 i18n.on('languageChanged', updateHtmlLang);

@@ -7,25 +7,28 @@ interface CacheEntry {
 }
 
 const signedUrlCache = new Map<string, CacheEntry>();
+const refreshBufferMs = 30_000;
+let cacheGeneration = 0;
 
-// Clear cached URLs whenever auth state changes (e.g. sign out or admin sign in)
-// so private/public permissions are always re-checked freshly.
+// Don't let an in-flight response from the previous identity refill the cache.
 export function clearSignedUrlCache(): void {
+  cacheGeneration += 1;
   signedUrlCache.clear();
 }
 
 export function invalidateSignedUrl(path: string): void {
+  cacheGeneration += 1;
   signedUrlCache.delete(path);
 }
 
 /**
  * Fetches signed URLs for a batch of private-bucket paths in a single round trip,
- * reusing fresh cached URLs when still valid (> 5 min remaining).
+ * reusing cached URLs only before their conservative refresh deadline.
  */
 export async function getSignedUrls(paths: string[]): Promise<Map<string, string>> {
   const result = new Map<string, string>();
   const now = Date.now();
-  const refreshBufferMs = 5 * 60 * 1000;
+  const generation = cacheGeneration;
   const uniqueMissing: string[] = [];
   const seen = new Set<string>();
 
@@ -42,15 +45,22 @@ export async function getSignedUrls(paths: string[]): Promise<Map<string, string
 
   if (uniqueMissing.length === 0) return result;
 
+  // Start the lifetime before the request, not after the response arrives.
+  const expiresAt = Date.now() + SIGNED_URL_TTL_SECONDS * 1000;
   const { data, error } = await supabase.storage
     .from(STORAGE_BUCKET)
     .createSignedUrls(uniqueMissing, SIGNED_URL_TTL_SECONDS);
 
-  if (error || !data) {
-    return result;
-  }
+  if (generation !== cacheGeneration) return new Map();
 
-  const expiresAt = Date.now() + SIGNED_URL_TTL_SECONDS * 1000;
+  const receivedAt = Date.now();
+  for (const [path] of result) {
+    const cached = signedUrlCache.get(path);
+    if (!cached || cached.expiresAt - refreshBufferMs <= receivedAt) result.delete(path);
+    else result.set(path, cached.url);
+  }
+  if (error || !data || expiresAt - refreshBufferMs <= receivedAt) return result;
+
   for (const item of data) {
     if (item.path && item.signedUrl && !item.error) {
       signedUrlCache.set(item.path, { url: item.signedUrl, expiresAt });
@@ -127,9 +137,45 @@ export async function uploadWithProgress(
   });
 }
 
+export async function storagePathExists(path: string): Promise<boolean> {
+  const { data, error } = await supabase.storage.from(STORAGE_BUCKET).exists(path);
+  if (error) throw error;
+  return data;
+}
+
 export async function removeStoragePaths(paths: (string | null | undefined)[]): Promise<void> {
   const clean = Array.from(new Set(paths.filter((p): p is string => Boolean(p))));
   if (clean.length === 0) return;
   clean.forEach(invalidateSignedUrl);
-  await supabase.storage.from(STORAGE_BUCKET).remove(clean);
+  const { error } = await supabase.storage.from(STORAGE_BUCKET).remove(clean);
+  if (error) throw error;
+}
+
+type PendingCleanup = { paths: string[]; part_deleted: boolean };
+
+export async function getPendingMediaCleanup(partId: string): Promise<PendingCleanup | null> {
+  const { data, error } = await supabase.from('pending_media_cleanup')
+    .select('paths, part_deleted').eq('part_id', partId).maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+export async function queueMediaDelete(partId: string, mediaId?: string): Promise<void> {
+  const { data, error } = await supabase.rpc('queue_media_delete', {
+    p_part_id: partId, ...(mediaId ? { p_media_id: mediaId } : {}),
+  });
+  if (error) throw error;
+  if (data !== true) throw new Error('Database deletion not confirmed. Refresh and retry.');
+}
+
+export async function finishMediaCleanup(partId: string): Promise<void> {
+  const pending = await getPendingMediaCleanup(partId);
+  if (pending) {
+    for (let i = 0; i < pending.paths.length; i += 100) {
+      await removeStoragePaths(pending.paths.slice(i, i + 100));
+    }
+  }
+  const { data, error } = await supabase.rpc('finish_media_cleanup', { p_part_id: partId });
+  if (error) throw error;
+  if (data !== true) throw new Error('Storage cleanup not confirmed. Retry cleanup.');
 }

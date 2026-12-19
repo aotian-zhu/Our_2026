@@ -100,7 +100,7 @@ export const MAX_PHOTOS_PER_BATCH = 20;
 export const DISPLAY_IMAGE_MAX_DIM = 1920;
 export const THUMB_IMAGE_MAX_DIM = 640;
 export const PARTS_PAGE_SIZE = 12;
-export const SIGNED_URL_TTL_SECONDS = 3600; // 1 hour
+export const SIGNED_URL_TTL_SECONDS = 10 * 60; // 10 minutes
 
 export const ACCEPTED_IMAGE_TYPES = [
   'image/jpeg',

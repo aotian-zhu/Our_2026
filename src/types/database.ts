@@ -16,6 +16,7 @@ export interface PartRow {
   month: number;
   event_date: string | null;
   visibility: Visibility;
+  is_published: boolean;
   cover_media_id: string | null;
   created_at: string;
   updated_at: string;

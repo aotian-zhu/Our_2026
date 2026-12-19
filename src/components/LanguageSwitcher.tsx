@@ -39,7 +39,7 @@ export function LanguageSwitcher({ compact = false }: { compact?: boolean }) {
         onClick={() => setOpen((v) => !v)}
         aria-label={t('nav.language')}
         aria-expanded={open}
-        className="flex items-center gap-1.5 rounded-full border border-[#E6DAC8] bg-[#FFFDF9]/90 px-3 py-1.5 text-xs font-semibold text-[#3C3128] transition hover:border-[#D5C3AA] hover:bg-white sm:text-sm"
+        className="flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold text-[#3C3128] transition hover:bg-[#F7F0E3]/80 sm:text-[13px]"
       >
         <Globe className="h-3.5 w-3.5 text-[#7A6A5B]" />
         <span>{compact ? current.code.toUpperCase() : current.nativeLabel}</span>

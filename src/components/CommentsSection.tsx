@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Globe2, Lock, MessageCircle, Pencil, Trash2 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useAuth } from '../contexts/AuthContext';
@@ -14,15 +14,29 @@ interface CommentsSectionProps {
 }
 
 export function CommentsSection({ partId }: CommentsSectionProps) {
-  const { t, i18n } = useTranslation();
-  const { user, isAdmin, ensureIdentityWithNickname } = useAuth();
-  const { showToast } = useToast();
+  const { user, isAdmin, isLoading } = useAuth();
+  const scope = JSON.stringify([user?.id, isAdmin, isLoading]);
+  return (
+    <CommentComposer key={partId} partId={partId}>
+      {(refresh) => <CommentList key={scope} partId={partId} authLoading={isLoading} refresh={refresh} />}
+    </CommentComposer>
+  );
+}
 
+function CommentList({ partId, authLoading, refresh }: {
+  partId: string;
+  authLoading: boolean;
+  refresh: number;
+}) {
+  const { t, i18n } = useTranslation();
+  const { user, isAdmin } = useAuth();
+  const { showToast } = useToast();
   const [comments, setComments] = useState<CommentWithAuthor[]>([]);
   const [loading, setLoading] = useState(true);
-  const [content, setContent] = useState('');
-  const [visibility, setVisibility] = useState<Visibility>('PUBLIC');
-  const [submitting, setSubmitting] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const lifetimeRef = useRef<AbortController | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const savingRef = useRef(false);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState('');
@@ -30,75 +44,66 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
   const [savingEdit, setSavingEdit] = useState(false);
 
   const loadComments = useCallback(async () => {
+    if (authLoading || !lifetimeRef.current || lifetimeRef.current.signal.aborted) return;
+    requestRef.current?.abort();
+    const request = new AbortController();
+    requestRef.current = request;
+    const { signal } = request;
     setLoading(true);
-    const { data: rows, error } = await supabase
-      .from('comments')
-      .select('*')
-      .eq('part_id', partId)
-      .order('created_at', { ascending: true });
+    setLoadFailed(false);
+    try {
+      const { data: rows, error } = await supabase
+        .from('comments')
+        .select('*')
+        .eq('part_id', partId)
+        .order('created_at', { ascending: true })
+        .abortSignal(signal);
+      if (signal.aborted) return;
+      if (error || !rows) throw error ?? new Error();
 
-    if (error || !rows) {
-      setLoading(false);
-      return;
-    }
+      const authorIds = Array.from(new Set(rows.map((r) => r.author_id)));
+      const nameMap = new Map<string, string>();
+      if (authorIds.length > 0) {
+        const { data: profiles, error: profileError } = await supabase
+          .from('profiles')
+          .select('id, display_name')
+          .in('id', authorIds)
+          .abortSignal(signal);
+        if (profileError) throw profileError;
+        for (const p of profiles ?? []) nameMap.set(p.id, p.display_name);
+      }
 
-    const authorIds = Array.from(new Set(rows.map((r) => r.author_id)));
-    const nameMap = new Map<string, string>();
-
-    if (authorIds.length > 0) {
-      const { data: profiles } = await supabase
-        .from('profiles')
-        .select('id, display_name')
-        .in('id', authorIds);
-      for (const p of profiles ?? []) {
-        nameMap.set(p.id, p.display_name);
+      if (signal.aborted) return;
+      setComments(rows.map((r) => ({
+        ...r,
+        author_name: nameMap.get(r.author_id) ?? '',
+      })) as CommentWithAuthor[]);
+    } catch {
+      if (!signal.aborted) {
+        setComments([]);
+        setLoadFailed(true);
+      }
+    } finally {
+      if (!signal.aborted) {
+        requestRef.current = null;
+        setLoading(false);
       }
     }
+  }, [authLoading, partId]);
 
-    setComments(
-      rows.map((r) => ({
-        ...r,
-        author_name: nameMap.get(r.author_id) ?? t('month.anonymous'),
-      })) as CommentWithAuthor[]
-    );
-    setLoading(false);
-  }, [partId, t]);
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    lifetimeRef.current = lifetime;
+    return () => {
+      lifetime.abort();
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
+  }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     void loadComments();
-  }, [loadComments, user?.id, isAdmin]);
-
-  const handleCreate = async (e: FormEvent) => {
-    e.preventDefault();
-    const trimmed = content.trim();
-    if (!trimmed) return;
-
-    const ok = await ensureIdentityWithNickname();
-    if (!ok) return;
-
-    const { data: sessionData } = await supabase.auth.getSession();
-    const uid = sessionData.session?.user?.id;
-    if (!uid) return;
-
-    setSubmitting(true);
-    try {
-      const { error } = await supabase.from('comments').insert({
-        part_id: partId,
-        author_id: uid,
-        content: trimmed,
-        visibility,
-      });
-      if (error) throw error;
-      setContent('');
-      setVisibility('PUBLIC');
-      showToast(t('comments.posted'), 'success');
-      await loadComments();
-    } catch (err) {
-      showToast(getErrorMessage(err, t('comments.error')), 'error');
-    } finally {
-      setSubmitting(false);
-    }
-  };
+  }, [loadComments, refresh]);
 
   const startEdit = (comment: CommentWithAuthor) => {
     setEditingId(comment.id);
@@ -108,38 +113,49 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
 
   const handleSaveEdit = async (commentId: string) => {
     const trimmed = editingText.trim();
-    if (!trimmed) return;
+    const signal = lifetimeRef.current?.signal;
+    if (!trimmed || !signal || signal.aborted || savingRef.current) return;
+    savingRef.current = true;
     setSavingEdit(true);
     try {
       const { error } = await supabase
         .from('comments')
         .update({ content: trimmed, visibility: editingVisibility })
+        .eq('part_id', partId)
         .eq('id', commentId);
+      if (signal.aborted) return;
       if (error) throw error;
-      setEditingId(null);
+      setEditingId((id) => id === commentId ? null : id);
       showToast(t('comments.updated'), 'success');
-      await loadComments();
+      void loadComments();
     } catch (err) {
-      showToast(getErrorMessage(err, t('comments.error')), 'error');
+      if (!signal.aborted) showToast(getErrorMessage(err, t('comments.error')), 'error');
     } finally {
-      setSavingEdit(false);
+      if (!signal.aborted) {
+        savingRef.current = false;
+        setSavingEdit(false);
+      }
     }
   };
 
   const handleDelete = async (commentId: string) => {
-    if (!window.confirm(t('comments.deleteConfirm'))) return;
+    const signal = lifetimeRef.current?.signal;
+    if (!signal || signal.aborted || !window.confirm(t('comments.deleteConfirm'))) return;
     try {
-      const { error } = await supabase.from('comments').delete().eq('id', commentId);
+      const { error } = await supabase.from('comments').delete().eq('part_id', partId).eq('id', commentId);
+      if (signal.aborted) return;
       if (error) throw error;
-      showToast(t('comments.deleted'), 'success');
+      setEditingId((id) => id === commentId ? null : id);
       setComments((prev) => prev.filter((c) => c.id !== commentId));
+      showToast(t('comments.deleted'), 'success');
+      void loadComments();
     } catch (err) {
-      showToast(getErrorMessage(err, t('comments.error')), 'error');
+      if (!signal.aborted) showToast(getErrorMessage(err, t('comments.error')), 'error');
     }
   };
 
   return (
-    <section className="mt-12 border-t border-[#EAE0D1] pt-10">
+    <>
       <div className="mb-5 flex items-center gap-2.5">
         <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-[#FFF0E8] text-[#E85E3D]">
           <MessageCircle className="h-4.5 w-4.5" />
@@ -148,9 +164,11 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
           <h2 className="font-[var(--font-heading)] text-xl font-bold text-[#2B231D]">
             {t('comments.title')}
           </h2>
-          <p className="text-xs font-medium text-[#8C7B6E]">
-            {t('comments.count', { count: comments.length })}
-          </p>
+          {!loading && !loadFailed && (
+            <p className="text-xs font-medium text-[#8C7B6E]">
+              {t('comments.count', { count: comments.length })}
+            </p>
+          )}
         </div>
       </div>
 
@@ -160,6 +178,13 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
           <div className="rounded-2xl bg-[#F7F0E4]/70 p-6 text-center text-sm text-[#8C7B6E]">
             {t('common.loading')}
           </div>
+        ) : loadFailed ? (
+          <div role="alert" className="rounded-2xl bg-[#FFF3F1] p-6 text-center text-sm text-[#B3332B]">
+            <p>{t('common.error')}</p>
+            <button type="button" onClick={() => void loadComments()} className="mt-2 font-bold underline">
+              {t('common.retry')}
+            </button>
+          </div>
         ) : comments.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-[#DFD3C2] bg-[#FFFDF9]/60 p-6 text-center text-sm text-[#8C7B6E]">
             {t('comments.empty')}
@@ -167,7 +192,7 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
         ) : (
           comments.map((comment) => {
             const canManage = Boolean(user && (comment.author_id === user.id || isAdmin));
-            const isEditing = editingId === comment.id;
+            const isEditing = canManage && editingId === comment.id;
             const isEdited = comment.updated_at !== comment.created_at;
 
             return (
@@ -178,7 +203,7 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-bold text-[#2B231D]">
-                      {comment.author_name}
+                      {comment.author_name || t('month.anonymous')}
                       {user?.id === comment.author_id && (
                         <span className="ml-1.5 text-xs font-semibold text-[#D85A3A]">
                           ({t('common.you')})
@@ -278,7 +303,92 @@ export function CommentsSection({ partId }: CommentsSectionProps) {
           })
         )}
       </div>
+    </>
+  );
+}
 
+function CommentComposer({ partId, children }: CommentsSectionProps & {
+  children: (refresh: number) => ReactNode;
+}) {
+  const { t } = useTranslation();
+  const { user, isAdmin, isLoading, isAnonymous, ensureIdentityWithNickname } = useAuth();
+  const { showToast } = useToast();
+  const [content, setContent] = useState('');
+  const [visibility, setVisibility] = useState<Visibility>('PUBLIC');
+  const [submitting, setSubmitting] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const activePart = useRef<AbortController | null>(null);
+  const activeAuth = useRef({ userId: user?.id, isAdmin, epoch: 0 });
+  const pending = useRef(false);
+
+  useLayoutEffect(() => {
+    const lifetime = new AbortController();
+    activePart.current = lifetime;
+    return () => lifetime.abort();
+  }, []);
+  useLayoutEffect(() => {
+    const previous = activeAuth.current;
+    if (previous.userId === user?.id && previous.isAdmin === isAdmin) return;
+    activeAuth.current = { userId: user?.id, isAdmin, epoch: previous.epoch + 1 };
+    if (!previous.userId && isAnonymous && !isAdmin && pending.current) return;
+    setContent('');
+    setVisibility('PUBLIC');
+  }, [user?.id, isAdmin, isAnonymous]);
+
+  const handleCreate = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = content.trim();
+    const signal = activePart.current?.signal;
+    const initialUserId = user?.id;
+    if (!trimmed || !signal || signal.aborted || pending.current || isLoading) return;
+
+    pending.current = true;
+    setSubmitting(true);
+    const initialAuth = activeAuth.current;
+    let acceptedUserId = initialUserId;
+    const isCurrent = () => {
+      const current = activeAuth.current;
+      return !signal.aborted && (current.epoch === initialAuth.epoch || (
+        !initialUserId && current.epoch === initialAuth.epoch + 1 &&
+        current.userId === acceptedUserId && !current.isAdmin
+      ));
+    };
+    try {
+      if (!(await ensureIdentityWithNickname()) || signal.aborted) return;
+      const { data, error: sessionError } = await supabase.auth.getSession();
+      if (signal.aborted) return;
+      if (sessionError) throw sessionError;
+      const identity = data.session?.user;
+      // A first-time commenter may create an anonymous identity in the nickname modal.
+      if (!identity || (initialUserId ? identity.id !== initialUserId : !identity.is_anonymous)) return;
+      acceptedUserId = identity.id;
+      if (!isCurrent()) return;
+
+      const { error } = await supabase.from('comments').insert({
+        part_id: partId,
+        author_id: identity.id,
+        content: trimmed,
+        visibility,
+      });
+      if (!isCurrent()) return;
+      if (error) throw error;
+      setContent('');
+      setVisibility('PUBLIC');
+      showToast(t('comments.posted'), 'success');
+      setRefresh((value) => value + 1);
+    } catch (err) {
+      if (isCurrent()) showToast(getErrorMessage(err, t('comments.error')), 'error');
+    } finally {
+      if (!signal.aborted) {
+        pending.current = false;
+        setSubmitting(false);
+      }
+    }
+  };
+
+  return (
+    <section className="mt-12 border-t border-[#EAE0D1] pt-10">
+      {children(refresh)}
       {/* New comment form */}
       <form
         onSubmit={handleCreate}

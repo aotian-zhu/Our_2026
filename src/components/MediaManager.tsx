@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
@@ -27,12 +27,19 @@ import {
   validateImageFile,
   validateVideoFile,
 } from '../lib/media';
-import { removeStoragePaths, uploadWithProgress } from '../lib/storage';
+import { finishMediaCleanup, getPendingMediaCleanup, queueMediaDelete, removeStoragePaths, storagePathExists, uploadWithProgress } from '../lib/storage';
 import { supabase } from '../lib/supabase';
 import type { MediaRow } from '../types/database';
 
 interface UploadTask {
   localId: string;
+  partId: string;
+  uploaderId: string;
+  attempt: {
+    paths: Set<string>;
+    record?: Partial<MediaRow>;
+    insertUncertain?: boolean;
+  };
   file: File;
   kind: 'IMAGE' | 'VIDEO';
   status: 'preparing' | 'uploading' | 'error';
@@ -50,13 +57,29 @@ interface MediaManagerProps {
   onCoverChange: (mediaId: string | null) => void;
 }
 
-let localUploadSeq = 0;
-
 function makeUuid(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+async function findUploadedMedia(task: UploadTask): Promise<MediaRow | null> {
+  const { data, error } = await supabase.from('media').select('*').eq('id', task.localId).maybeSingle();
+  if (error) throw error;
+  if (data && (data.part_id !== task.partId || data.uploader_id !== task.uploaderId ||
+    data.storage_path !== task.attempt.record?.storage_path ||
+    data.thumb_path !== task.attempt.record?.thumb_path)) {
+    throw new Error('Upload identity could not be verified. Files were kept.');
   }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return data;
+}
+
+async function clearUploadFiles(task: UploadTask) {
+  await removeStoragePaths([...task.attempt.paths]);
+  task.attempt.paths.clear();
 }
 
 export function MediaManager({
@@ -71,10 +94,26 @@ export function MediaManager({
   const { showToast } = useToast();
   const imageInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const uploadLock = useRef(false);
+  const [uploadBusy, setUploadBusy] = useState(false);
 
   const [tasks, setTasks] = useState<UploadTask[]>([]);
   const [captionDrafts, setCaptionDrafts] = useState<Record<string, string>>({});
   const [savingOrder, setSavingOrder] = useState(false);
+  const [pendingCleanup, setPendingCleanup] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deleteLock = useRef(false);
+
+  useEffect(() => {
+    if (!partId) return;
+    let active = true;
+    void getPendingMediaCleanup(partId).then((pending) => {
+      if (active && pending) setPendingCleanup(true);
+    }).catch((err) => {
+      if (active) showToast(getErrorMessage(err, t('common.error')), 'error');
+    });
+    return () => { active = false; };
+  }, [partId, showToast, t]);
 
   const maxVideoMb = Math.round(MAX_VIDEO_SIZE_BYTES / (1024 * 1024));
   const maxImageMb = Math.round(MAX_IMAGE_INPUT_BYTES / (1024 * 1024));
@@ -90,102 +129,111 @@ export function MediaManager({
     setTasks((prev) => prev.filter((task) => task.localId !== localId));
   };
 
-  const runUploadTask = async (
-    task: UploadTask,
-    targetPartId: string,
-    uploaderId: string,
-    orderIndex: number
-  ): Promise<MediaRow | null> => {
+  const runUploadTask = async (task: UploadTask, orderIndex: number): Promise<MediaRow | null> => {
+    const { localId: mediaUuid, partId: targetPartId, uploaderId, attempt } = task;
+    const finish = (row: MediaRow) => {
+      removeTask(mediaUuid);
+      return row;
+    };
+    const put = (path: string, file: Blob, type: string, progress?: (pct: number) => void) => {
+      attempt.paths.add(path); // Include writes whose response might be lost.
+      return uploadWithProgress(path, file, type, progress);
+    };
+    updateTask(mediaUuid, { status: 'preparing', progress: 0, error: undefined });
     try {
-      const mediaUuid = makeUuid();
-      let storagePath = '';
-      let thumbPath: string | null = null;
-      let width: number | null = null;
-      let height: number | null = null;
-      let durationSec: number | null = null;
-      let mimeType = task.file.type;
-      let uploadedSize = task.file.size;
-
-      if (task.kind === 'IMAGE') {
-        updateTask(task.localId, { status: 'preparing', progress: 8, error: undefined });
-        const processed = await processImageForUpload(task.file);
-        storagePath = `${targetPartId}/${mediaUuid}.${processed.extension}`;
-        thumbPath = `${targetPartId}/thumb_${mediaUuid}.${processed.extension}`;
-        width = processed.width || null;
-        height = processed.height || null;
-        mimeType = processed.mimeType;
-        uploadedSize = processed.displayBlob.size;
-
-        updateTask(task.localId, { status: 'uploading', progress: 18 });
-        await uploadWithProgress(storagePath, processed.displayBlob, mimeType, (pct) => {
-          updateTask(task.localId, { progress: Math.round(18 + pct * 0.62) });
-        });
-
-        // Upload lightweight thumbnail (skip duplicate if identical animated GIF)
-        if (processed.thumbBlob !== processed.displayBlob) {
-          await uploadWithProgress(thumbPath, processed.thumbBlob, mimeType, (pct) => {
-            updateTask(task.localId, { progress: Math.round(80 + pct * 0.16) });
-          });
-        } else {
-          thumbPath = storagePath;
+      if (attempt.insertUncertain) {
+        const existing = await findUploadedMedia(task);
+        if (existing) return finish(existing);
+        for (const path of attempt.paths) {
+          if (!(await storagePathExists(path))) throw new Error('Uploaded file is missing; database retry stopped.');
         }
       } else {
-        updateTask(task.localId, { status: 'preparing', progress: 5, error: undefined });
-        const meta = await extractVideoMetadata(task.file);
-        width = meta.width;
-        height = meta.height;
-        durationSec = meta.durationSec;
-        const ext = getVideoExtension(task.file);
-        storagePath = `${targetPartId}/${mediaUuid}.${ext}`;
+        await clearUploadFiles(task);
+        let storagePath: string;
+        let thumbPath: string | null = null;
+        let width: number | null;
+        let height: number | null;
+        let durationSec: number | null = null;
+        let mimeType = task.file.type;
+        let uploadedSize = task.file.size;
 
-        if (meta.posterBlob) {
-          const posterExt = meta.posterBlob.type === 'image/webp' ? 'webp' : 'jpg';
-          thumbPath = `${targetPartId}/thumb_${mediaUuid}.${posterExt}`;
-          try {
-            await uploadWithProgress(thumbPath, meta.posterBlob, meta.posterBlob.type);
-          } catch {
-            thumbPath = null;
+        if (task.kind === 'IMAGE') {
+          const processed = await processImageForUpload(task.file);
+          storagePath = `${targetPartId}/${mediaUuid}.${processed.extension}`;
+          thumbPath = processed.thumbBlob === processed.displayBlob
+            ? storagePath : `${targetPartId}/thumb_${mediaUuid}.${processed.extension}`;
+          width = processed.width || null;
+          height = processed.height || null;
+          mimeType = processed.mimeType;
+          uploadedSize = processed.displayBlob.size;
+          updateTask(mediaUuid, { status: 'uploading', progress: 18 });
+          await put(storagePath, processed.displayBlob, mimeType, (pct) => {
+            updateTask(mediaUuid, { progress: Math.round(18 + pct * 0.62) });
+          });
+          if (thumbPath !== storagePath) {
+            await put(thumbPath, processed.thumbBlob, mimeType, (pct) => {
+              updateTask(mediaUuid, { progress: Math.round(80 + pct * 0.16) });
+            });
+          }
+        } else {
+          const meta = await extractVideoMetadata(task.file);
+          width = meta.width;
+          height = meta.height;
+          durationSec = meta.durationSec;
+          storagePath = `${targetPartId}/${mediaUuid}.${getVideoExtension(task.file)}`;
+          mimeType ||= 'video/mp4';
+          updateTask(mediaUuid, { status: 'uploading', progress: 10 });
+          await put(storagePath, task.file, mimeType, (pct) => {
+            updateTask(mediaUuid, { progress: Math.round(10 + pct * 0.80) });
+          });
+          if (meta.posterBlob) {
+            const ext = meta.posterBlob.type === 'image/webp' ? 'webp' : 'jpg';
+            thumbPath = `${targetPartId}/thumb_${mediaUuid}.${ext}`;
+            await put(thumbPath, meta.posterBlob, meta.posterBlob.type);
           }
         }
 
-        updateTask(task.localId, { status: 'uploading', progress: 10 });
-        await uploadWithProgress(storagePath, task.file, mimeType || 'video/mp4', (pct) => {
-          updateTask(task.localId, { progress: Math.round(10 + pct * 0.86) });
-        });
+        attempt.record = {
+          id: mediaUuid, part_id: targetPartId, uploader_id: uploaderId,
+          storage_path: storagePath, thumb_path: thumbPath, media_type: task.kind,
+          mime_type: mimeType, file_name: task.file.name.slice(0, 255), file_size: uploadedSize,
+          width, height, duration_sec: durationSec, display_order: orderIndex,
+        };
       }
 
-      const { data: inserted, error: insertError } = await supabase
-        .from('media')
-        .insert({
-          id: mediaUuid,
-          part_id: targetPartId,
-          uploader_id: uploaderId,
-          storage_path: storagePath,
-          thumb_path: thumbPath,
-          media_type: task.kind,
-          mime_type: mimeType,
-          file_name: task.file.name.slice(0, 255),
-          file_size: uploadedSize,
-          width,
-          height,
-          duration_sec: durationSec,
-          display_order: orderIndex,
-        })
-        .select('*')
-        .single();
+      if (!attempt.record) throw new Error('Missing upload record.');
+      updateTask(mediaUuid, { status: 'uploading', progress: 98 });
+      const wasUncertain = attempt.insertUncertain;
+      attempt.insertUncertain = true;
+      const { data, error } = await supabase.from('media').insert(attempt.record).select('*').single();
+      if (!error && data) return finish(data);
 
-      if (insertError || !inserted) {
-        await removeStoragePaths([storagePath, thumbPath]);
-        throw insertError ?? new Error('Failed to save media record');
+      const existing = await findUploadedMedia(task);
+      if (existing) return finish(existing);
+      // Only a definitive rejection of the first write permits compensation.
+      // An empty lookup cannot rule out a request that is still committing.
+      if (!wasUncertain && error && ['23502', '23503', '23514', '42501', '22P02'].includes(error.code)) {
+        attempt.insertUncertain = false;
       }
-
-      removeTask(task.localId);
-      return inserted as MediaRow;
+      throw error ?? new Error('Failed to save media record');
     } catch (err) {
-      updateTask(task.localId, {
-        status: 'error',
-        error: getErrorMessage(err, t('form.uploadFailed')),
-      });
+      let message = getErrorMessage(err, t('form.uploadFailed'));
+      if (attempt.insertUncertain) {
+        try {
+          const existing = await findUploadedMedia(task);
+          if (existing) return finish(existing);
+        } catch (verificationError) {
+          message += ` — ${getErrorMessage(verificationError, t('common.error'))}`;
+        }
+        message += ' — Database write not confirmed; files kept. Retry this upload.';
+      } else {
+        try {
+          await clearUploadFiles(task);
+        } catch (cleanupError) {
+          message += ` — Storage cleanup incomplete: ${getErrorMessage(cleanupError, t('common.error'))}`;
+        }
+      }
+      updateTask(mediaUuid, { status: 'error', error: message });
       return null;
     }
   };
@@ -218,79 +266,84 @@ export function MediaManager({
 
     if (validFiles.length === 0) return;
 
-    const targetPartId = partId ?? (await ensurePartSaved());
-    if (!targetPartId) return;
-
-    const { data: sessionData } = await supabase.auth.getSession();
-    const uploaderId = sessionData.session?.user?.id;
-    if (!uploaderId) return;
-
-    const newTasks: UploadTask[] = validFiles.map((file) => ({
-      localId: `task-${++localUploadSeq}`,
-      file,
-      kind,
-      status: 'preparing',
-      progress: 0,
-    }));
-
-    setTasks((prev) => [...prev, ...newTasks]);
-
-    let currentMedia = [...media];
-    let currentCover = coverMediaId;
-    let nextOrder = currentMedia.length;
-
-    for (const task of newTasks) {
-      const row = await runUploadTask(task, targetPartId, uploaderId, nextOrder);
-      if (row) {
-        nextOrder += 1;
-        currentMedia = [...currentMedia, row];
+    if (uploadLock.current || deleteLock.current || savingOrder) return;
+    uploadLock.current = true;
+    setUploadBusy(true);
+    try {
+      const targetPartId = partId ?? (await ensurePartSaved());
+      if (!targetPartId) return;
+      const { data, error } = await supabase.auth.getSession();
+      if (error || !data.session) throw error ?? new Error('Authentication required.');
+      const newTasks: UploadTask[] = validFiles.map((file) => ({
+        localId: makeUuid(), partId: targetPartId, uploaderId: data.session.user.id,
+        attempt: { paths: new Set() }, file, kind, status: 'preparing', progress: 0,
+      }));
+      setTasks((prev) => [...prev, ...newTasks]);
+      let currentMedia = [...media];
+      let currentCover = coverMediaId;
+      for (const task of newTasks) {
+        const row = await runUploadTask(task, currentMedia.length);
+        if (!row) continue;
+        currentMedia = [...currentMedia.filter((item) => item.id !== row.id), row];
         onMediaChange(currentMedia);
-
-        // Automatically assign first uploaded image as cover if none exists
         if (!currentCover && row.media_type === 'IMAGE') {
-          currentCover = row.id;
-          await supabase.from('parts').update({ cover_media_id: row.id }).eq('id', targetPartId);
-          onCoverChange(row.id);
+          if (await saveCover(targetPartId, row.id, true)) currentCover = row.id;
         }
       }
+    } catch (err) {
+      showToast(getErrorMessage(err, t('form.uploadFailed')), 'error');
+    } finally {
+      uploadLock.current = false;
+      setUploadBusy(false);
     }
   };
 
   const handleRetryTask = async (task: UploadTask) => {
-    const targetPartId = partId ?? (await ensurePartSaved());
-    if (!targetPartId) return;
-    const { data: sessionData } = await supabase.auth.getSession();
-    const uploaderId = sessionData.session?.user?.id;
-    if (!uploaderId) return;
-
-    const row = await runUploadTask(task, targetPartId, uploaderId, media.length);
-    if (row) {
-      const next = [...media, row];
-      onMediaChange(next);
-      if (!coverMediaId && row.media_type === 'IMAGE') {
-        await supabase.from('parts').update({ cover_media_id: row.id }).eq('id', targetPartId);
-        onCoverChange(row.id);
+    if (uploadLock.current || deleteLock.current || savingOrder) return;
+    uploadLock.current = true;
+    setUploadBusy(true);
+    try {
+      const { data, error } = await supabase.auth.getSession();
+      if (error) throw error;
+      if (partId !== task.partId || data.session?.user.id !== task.uploaderId) {
+        throw new Error('Retry requires the original part and account.');
       }
+      const row = await runUploadTask(task, media.length);
+      if (!row) return;
+      onMediaChange([...media.filter((item) => item.id !== row.id), row]);
+      if (!coverMediaId && row.media_type === 'IMAGE') await saveCover(partId, row.id, true);
+    } catch (err) {
+      showToast(getErrorMessage(err, t('form.uploadFailed')), 'error');
+    } finally {
+      uploadLock.current = false;
+      setUploadBusy(false);
+    }
+  };
+
+  const saveCover = async (targetPartId: string, mediaId: string, onlyIfEmpty = false) => {
+    try {
+      const update = supabase.from('parts').update({ cover_media_id: mediaId }).eq('id', targetPartId);
+      const { data, error } = await (onlyIfEmpty ? update.is('cover_media_id', null) : update)
+        .select('id').maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error('Cover update not confirmed. Refresh or set the cover again.');
+      onCoverChange(mediaId);
+      return true;
+    } catch (err) {
+      showToast(getErrorMessage(err, t('common.error')), 'error');
+      return false;
     }
   };
 
   const handleSetCover = async (mediaId: string) => {
-    if (!partId) return;
-    const { error } = await supabase
-      .from('parts')
-      .update({ cover_media_id: mediaId })
-      .eq('id', partId);
-    if (error) {
-      showToast(getErrorMessage(error, t('common.error')), 'error');
-      return;
+    if (partId && !uploadLock.current && await saveCover(partId, mediaId)) {
+      showToast(t('form.coverUpdated'), 'success');
     }
-    onCoverChange(mediaId);
-    showToast(t('form.coverUpdated'), 'success');
   };
 
   const handleMove = async (index: number, direction: -1 | 1) => {
     const target = index + direction;
-    if (target < 0 || target >= media.length || !partId) return;
+    if (target < 0 || target >= media.length || !partId || uploadLock.current || deleteLock.current) return;
 
     const reordered = [...media];
     const [moved] = reordered.splice(index, 1);
@@ -328,24 +381,33 @@ export function MediaManager({
     showToast(t('form.captionSaved'), 'success');
   };
 
-  const handleDeleteMedia = async (item: MediaRow) => {
-    if (!window.confirm(t('form.confirmRemoveMedia'))) return;
+  const handleDeleteMedia = async (item?: MediaRow) => {
+    if (!partId || deleteLock.current || uploadLock.current || savingOrder) return;
+    if (item && !window.confirm(t('form.confirmRemoveMedia'))) return;
+    deleteLock.current = true;
+    setDeleting(true);
     try {
-      // Remove files first (while DB row still authorizes via can_edit_part)
-      await removeStoragePaths([item.storage_path, item.thumb_path]);
-      const { error } = await supabase.from('media').delete().eq('id', item.id);
-      if (error) throw error;
-
-      const remaining = media.filter((m) => m.id !== item.id);
-      onMediaChange(remaining);
-
-      if (coverMediaId === item.id && partId) {
-        const nextCover = remaining.find((m) => m.media_type === 'IMAGE')?.id ?? null;
-        await supabase.from('parts').update({ cover_media_id: nextCover }).eq('id', partId);
-        onCoverChange(nextCover);
+      if (item) {
+        try {
+          await queueMediaDelete(partId, item.id);
+        } catch (err) {
+          // A lost response can leave the row deleted and cleanup queued.
+          const { data, error } = await supabase.from('media').select('id')
+            .eq('part_id', partId).eq('id', item.id).maybeSingle();
+          if (error || data || !(await getPendingMediaCleanup(partId))) throw err;
+        }
+        onMediaChange(media.filter((m) => m.id !== item.id));
+        // The foreign key clears a deleted cover atomically. The user can select another.
+        if (coverMediaId === item.id) onCoverChange(null);
       }
+      setPendingCleanup(true);
+      await finishMediaCleanup(partId);
+      setPendingCleanup(false);
     } catch (err) {
       showToast(getErrorMessage(err, t('common.error')), 'error');
+    } finally {
+      deleteLock.current = false;
+      setDeleting(false);
     }
   };
 
@@ -408,6 +470,15 @@ export function MediaManager({
         {t('form.batchLimitHint', { count: MAX_PHOTOS_PER_BATCH, mb: maxVideoMb })}
       </p>
 
+      {pendingCleanup && (
+        <div role="status" className="rounded-xl bg-[#FFF3F1] p-3 text-xs text-[#B3332B]">
+          {t('form.cleanupPending', { defaultValue: '媒体记录已移除，文件清理尚未确认。' })}{' '}
+          <button type="button" disabled={deleting || uploadBusy} onClick={() => void handleDeleteMedia()} className="underline disabled:opacity-50">
+            {t('form.retryCleanup', { defaultValue: '重试文件清理' })}
+          </button>
+        </div>
+      )}
+
       {/* Active uploads */}
       {tasks.length > 0 && (
         <div className="space-y-2">
@@ -439,13 +510,16 @@ export function MediaManager({
                       <RotateCcw className="h-3 w-3" />
                       {t('form.retry')}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => removeTask(task.localId)}
-                      className="rounded-full p-1 text-[#8C7B6E] hover:bg-[#F4ECE0]"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
+                    {!task.attempt.insertUncertain && task.attempt.paths.size === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => removeTask(task.localId)}
+                        aria-label={t('form.remove')}
+                        className="rounded-full p-1 text-[#8C7B6E] hover:bg-[#F4ECE0]"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <span className="shrink-0 text-[11px] font-semibold tabular-nums text-[#7A6A5B]">

@@ -188,7 +188,7 @@ export function PhotoCarousel({ photos, accentColor = '#FF7A59' }: PhotoCarousel
                 }
                 style={{ zIndex }}
                 onClick={isActive ? handleCardClick : () => goTo(index)}
-                className="absolute inset-0 overflow-hidden rounded-[28px] border-[3px] border-[#FFFDF9] bg-[#F2EAE0] shadow-[0_20px_42px_-18px_rgba(43,35,29,0.28)]"
+                className="absolute inset-0 overflow-hidden rounded-[8px] border-[10px] border-b-[26px] border-[#FFFDF8] bg-[#F2EAE0] shadow-[0_20px_42px_-16px_rgba(43,35,29,0.34)]"
               >
                 {url ? (
                   <img
